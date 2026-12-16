@@ -36,6 +36,7 @@ import { type ContentGuideInput, GuideBodyResult, type GuideTitle, GuideTitlesRe
 import { buildCutList, PHOTO_DONTS, PHOTO_RULES } from "../_lib/photo-guide";
 import { type BlockWarnings, buildWarnings } from "../_lib/guide-warnings";
 import { makeFill, productKind, pickHashtags, visibleBlocks } from "../_lib/guide-report";
+import type { MegaSale } from "@/lib/ai/content-guide/materials";
 import { ContentGuideReport, memoLocation, type ReportAuthor } from "./content-guide-report";
 
 const LABEL = "mb-1 block text-sm font-medium";
@@ -55,8 +56,22 @@ const SAMPLE_DELAY_MS = 700;
 export type GuideMaterials = Record<
   string,
   /** keywords = 피부 라인 고민 검색어, trending = 요즘 새로 뜬 검색어(SNS), ingredients = 관심 성분 (모두 약기법·전성분 기준으로 거른 것) */
-  /** droppedAppeals = 약기법 때문에 AI에 넘기지 않은 리뷰 소구점 (예: 순함) */
-  { hasReviews: boolean; appeals: string[]; droppedAppeals: string[]; complaints: string[]; candidates: string[]; reviewQuotes: string[]; keywords: string[]; trending: string[]; ingredients: string[]; megaSale: string | null }
+  /** appeals = 약기법 기준으로 거른 리뷰 소구점 전체 (순함은 빠져 있다). pickedAppeals = 리뷰 분석 「소구점 찾기」에서 고른 것 (주소로 넘어왔을 때만, 아니면 null) */
+  /** approvedQuotes = 리뷰 분석 탭에서 번역·약기법 검토·팀장 승인을 거친 일본어 후기. 있으면 한국어 reviewQuotes 대신 쓴다 */
+  {
+    hasReviews: boolean;
+    appeals: string[];
+    pickedAppeals: string[] | null;
+    complaints: string[];
+    candidates: string[];
+    reviewQuotes: string[];
+    approvedQuotes: { text_ja: string; translation_id: string }[];
+    keywords: string[];
+    trending: string[];
+    ingredients: string[];
+    /** 프로모션 캘린더의 다가오는 Qoo10 메가와리 (최대 2개, 화면에서 하나를 고른다) */
+    megaSales: MegaSale[];
+  }
 >;
 
 type ContentGuideProps = {
@@ -68,6 +83,8 @@ type ContentGuideProps = {
   /** 서버에 AI 키가 있으면 true → 「제작하기」가 /api/content-guide 를 부른다. 없으면 샘플 */
   aiEnabled: boolean;
   saved?: SavedGuide;
+  /** 처음 열 제품 (리뷰 분석 「소구점 찾기」에서 넘어온 제품). 없으면 첫 제품 */
+  initialProductId?: string;
 };
 
 /** 저장된 결과물(만든 가이드)을 다시 열 때 넘기는 값. 있으면 제작 칸을 숨기고 AI를 다시 부르지 않는다 */
@@ -79,7 +96,13 @@ export type SavedGuide = {
   direction: string;
   draft: GuideDraft;
   warnings: BlockWarnings;
+  /** 저장된 블록별 메모 { 블록 key: 메모 } */
+  memos?: Record<string, string>;
 };
+
+/** 메모를 다 쓰고 잠깐 멈추면 저장한다 */
+const MEMO_SAVE_DELAY_MS = 800;
+const MEMO_STATUS = { saving: "메모 저장 중…", saved: "메모 저장됨", error: "메모를 저장하지 못했어요 (DB 적용 전이면 저장되지 않아요)" } as const;
 
 type Fill = (text: string) => string;
 
@@ -138,6 +161,7 @@ function BodyPager({
   memos,
   onMemo,
   memoWhere,
+  memoStatus,
 }: {
   blocks: GuideBlock[];
   fill: Fill;
@@ -146,6 +170,8 @@ function BodyPager({
   onMemo: (blockKey: string, text: string) => void;
   /** 이 블록의 메모가 PDF 어디에 나오는지 */
   memoWhere: (blockKey: string) => string;
+  /** 메모 저장 상태 안내 (DB에 저장된 가이드만) */
+  memoStatus: string | null;
 }) {
   const [index, setIndex] = useState(0);
   const at = Math.min(index, blocks.length - 1);
@@ -178,7 +204,7 @@ function BodyPager({
         {b.options
           .filter((o) => o.text_ja)
           .map((o, j) => (
-            <div key={o.text_ja} className={`mt-2 ${j === 0 ? "" : "border-t pt-2"}`}>
+            <div key={j} className={`mt-2 ${j === 0 ? "" : "border-t pt-2"}`}>
               <p className="mb-1">{j === 0 ? <span className={RECOMMENDED}>가장 추천</span> : <span className="text-xs text-muted-foreground">다른 안</span>}</p>
               <p className="whitespace-pre-line" lang="ja">
                 {fill(o.text_ja)}
@@ -216,7 +242,7 @@ function BodyPager({
           placeholder="이 블록에 대한 검토 의견을 적어 주세요"
         />
         <p className="mt-1 text-xs text-muted-foreground">
-          PDF에서는 <span className="font-medium text-foreground">{memoWhere(b.key)}</span>에 적혀요 · 아직 저장되지 않아 새로고침하거나 다시 제작하면 사라져요.
+          PDF에서는 <span className="font-medium text-foreground">{memoWhere(b.key)}</span>에 적혀요.{memoStatus ? ` · ${memoStatus}` : ""}
         </p>
       </div>
     </div>
@@ -593,8 +619,8 @@ const CHANNEL_RULES: Partial<Record<GuideChannel, string[]>> = {
   ],
 };
 
-export function ContentGuide({ products, drafts, materials, author, aiEnabled, saved }: ContentGuideProps) {
-  const [productId, setProductId] = useState(saved?.productId ?? products[0].id);
+export function ContentGuide({ products, drafts, materials, author, aiEnabled, saved, initialProductId }: ContentGuideProps) {
+  const [productId, setProductId] = useState(saved?.productId ?? initialProductId ?? products[0].id);
   const [channel, setChannel] = useState<GuideChannel>(saved?.channel ?? "qoo10_detail");
   const [postType, setPostType] = useState<PostType>(saved?.postType ?? "general");
   const [slideCount, setSlideCount] = useState(saved?.slideCount ?? IG_MAX_SLIDES);
@@ -603,12 +629,22 @@ export function ContentGuide({ products, drafts, materials, author, aiEnabled, s
   const [generatedKey, setGeneratedKey] = useState<string | null>(savedKey);
   const [pickedId, setPickedId] = useState<string | null>(saved?.draft.id ?? null);
   const [loading, setLoading] = useState<"titles" | "body" | null>(null);
-  /** "제목 id:블록 key" → 메모 (화면에만 둔다) */
-  const [memos, setMemos] = useState<Record<string, string>>({});
+  /** "제목 id:블록 key" → 메모. 저장된 가이드(savedIds)의 메모는 DB에도 저장한다 (content_guides.memos) */
+  const [memos, setMemos] = useState<Record<string, string>>(
+    saved?.memos ? Object.fromEntries(Object.entries(saved.memos).map(([k, v]) => [`${saved.draft.id}:${k}`, v])) : {},
+  );
+  const [memoState, setMemoState] = useState<keyof typeof MEMO_STATUS | null>(null);
+  const memoTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  /** 고른 메가와리 일정 id ("" = 행사 넣지 않기). 안 골랐으면 가장 가까운 일정 */
+  const [megaSaleId, setMegaSaleId] = useState<string | null>(null);
+  /** 제품 id → 담당자가 고른 리뷰 소구점 (안 골랐으면 리뷰 분석에서 넘어온 것, 그것도 없으면 전체) */
+  const [chosenAppeals, setChosenAppeals] = useState<Record<string, string[]>>({});
   /** 강조할 방향 (선택, 50자). 제작할 때 방향 참고로 함께 보낸다 */
   const [direction, setDirection] = useState(saved?.direction ?? "");
   /** 제작할 때 실제로 반영한 방향 (제작 뒤에 칸을 고쳐도 결과·PDF는 이 값) */
   const [appliedDirection, setAppliedDirection] = useState(saved?.direction ?? "");
+  /** 제작할 때 반영한 소구점 (제작 뒤에 소구점을 바꾸면 다시 제작해야 반영된다) */
+  const [appliedAppeals, setAppliedAppeals] = useState<string | null>(null);
   /** PDF 뒤에 촬영 가이드(붙임 1쪽)를 붙일지 */
   const [withPhotoGuide, setWithPhotoGuide] = useState(true);
   /** AI로 만든 제목·본문 (AI 모드). 본문은 제목을 고를 때 채운다 */
@@ -622,11 +658,41 @@ export function ContentGuide({ products, drafts, materials, author, aiEnabled, s
   /** 제목(draft) id → 저장된 가이드 id. 「이 문구로 새 검토」·「만든 가이드에서 보기」에 쓴다 (저장된 결과물은 그 id 그대로) */
   const [savedIds, setSavedIds] = useState<Record<string, string>>(saved ? { [saved.draft.id]: saved.draft.id } : {});
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  useEffect(() => () => clearTimeout(timer.current), []);
+  useEffect(
+    () => () => {
+      clearTimeout(timer.current);
+      clearTimeout(memoTimer.current);
+    },
+    [],
+  );
+
+  /** 메모 한 칸을 고치면 화면에 바로 반영하고, 저장된 가이드면 잠깐 뒤에 그 가이드의 메모 전체를 저장한다 */
+  function changeMemo(draftId: string, blockKey: string, text: string) {
+    const next = { ...memos, [`${draftId}:${blockKey}`]: text };
+    setMemos(next);
+    const guideId = savedIds[draftId];
+    if (!guideId) return;
+    clearTimeout(memoTimer.current);
+    setMemoState("saving");
+    memoTimer.current = setTimeout(() => {
+      const prefix = `${draftId}:`;
+      const mine = Object.fromEntries(Object.entries(next).filter(([k]) => k.startsWith(prefix)).map(([k, v]) => [k.slice(prefix.length), v]));
+      fetch(`/api/content-guide/${guideId}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ memos: mine }) })
+        .then((res) => setMemoState(res.ok ? "saved" : "error"))
+        .catch(() => setMemoState("error"));
+    }, MEMO_SAVE_DELAY_MS);
+  }
 
   const product = products.find((p) => p.id === productId) ?? products[0];
-  const material = materials[product.id] ?? { hasReviews: false, appeals: [], droppedAppeals: [], complaints: [], candidates: [], reviewQuotes: [], keywords: [], trending: [], ingredients: [], megaSale: null };
+  const material = materials[product.id] ?? { hasReviews: false, appeals: [], pickedAppeals: null, complaints: [], candidates: [], reviewQuotes: [], approvedQuotes: [], keywords: [], trending: [], ingredients: [], megaSales: [] };
+  // 이번 제작에 쓸 소구점: 후보도 고른 것 안에서만 넘긴다
+  const appeals = chosenAppeals[product.id] ?? material.pickedAppeals ?? material.appeals;
+  const toggleAppeal = (label: string) =>
+    setChosenAppeals((m) => ({ ...m, [product.id]: appeals.includes(label) ? appeals.filter((a) => a !== label) : material.appeals.filter((a) => a === label || appeals.includes(a)) }));
   const hasPostType = channel === "instagram" || channel === "x";
+  const megaSale = megaSaleId === "" ? null : (material.megaSales.find((m) => m.id === megaSaleId) ?? material.megaSales[0] ?? null);
+  // 행사는 인스타 · X 의 「메가와리」 게시물에만 넣는다
+  const usesPromo = hasPostType && postType === "mega_sale";
   // 가장 추천을 맨 앞에 둔다
   const list = (aiEnabled || saved ? aiDrafts : drafts)
     .filter((d) => d.channel === channel && (!hasPostType || d.post_type === postType))
@@ -641,9 +707,9 @@ export function ContentGuide({ products, drafts, materials, author, aiEnabled, s
   // 개발 중 제품은 상세페이지를 아직 만들지 않는다
   const detailBlocked = channel === "qoo10_detail" && product.launch_status === "developing";
 
-  // 해시태그: 인스타그램은 시장 분석 검색어 상위 태그를 고민·트렌드에 덧붙인다 (X는 1~3개라 덧붙이지 않는다)
+  // 해시태그: 인스타그램은 시장 분석 검색어 상위 태그를 고민·트렌드에 덧붙인다 (X는 1~3개라 덧붙이지 않는다). AI 결과는 서버가 붙이고 판정까지 거쳐 저장한 그대로
   const { groups, keywordTags, list: hashtags } = current
-    ? pickHashtags(current.hashtags, channel, material.keywords)
+    ? pickHashtags(current.hashtags, channel, material.keywords, aiEnabled || Boolean(saved))
     : { groups: { brand: [], ingredient: [], trend: [] } as Hashtags, keywordTags: [] as string[], list: [] as string[] };
   const category = kind.ja;
 
@@ -670,12 +736,14 @@ export function ContentGuide({ products, drafts, materials, author, aiEnabled, s
         ingredients_ja: product.ingredients.map((i) => i.ja),
         line_products: products.filter((p) => p.id !== product.id && p.launch_status === "live").map((p) => p.name_ja),
       },
-      appeals: { praised: material.appeals, competitor_complaints: material.complaints, candidates: material.candidates },
+      appeals: { praised: appeals, competitor_complaints: material.complaints, candidates: material.candidates.filter((c) => appeals.includes(c)) },
       // 요즘 뜨는 말은 SNS(인스타·X)만
       keywords: { search: material.keywords, ingredients: material.ingredients, trending: hasPostType ? material.trending : [] },
-      review_quotes: material.hasReviews ? material.reviewQuotes : [],
+      // 후기: 승인된 일본어 후기가 있으면 그것만 (그대로 인용), 없으면 한국어 리뷰 원문 (프롬프트 v4)
+      review_quotes: material.hasReviews && material.approvedQuotes.length === 0 ? material.reviewQuotes : [],
+      approved_quotes: material.hasReviews ? material.approvedQuotes : [],
       evidence: [],
-      promo: postType === "mega_sale" && hasPostType ? material.megaSale : null,
+      promo: usesPromo ? (megaSale?.promo ?? null) : null,
       channel,
       post_type: hasPostType ? postType : "general",
       season: null,
@@ -698,10 +766,11 @@ export function ContentGuide({ products, drafts, materials, author, aiEnabled, s
     setMemos({});
     setAiError(null);
     setAppliedDirection(direction.trim());
+    setAppliedAppeals(appeals.join("|"));
     if (!aiEnabled) return wait("titles", () => setGeneratedKey(key));
     setLoading("titles");
     try {
-      const json = await postAi({ step: "titles", product_id: product.id, input: aiInput() });
+      const json = await postAi({ step: "titles", product_id: product.id, input: aiInput(), promo_event_id: usesPromo ? megaSale?.id : undefined });
       const titles = GuideTitlesResult.parse({ titles: json.titles }).titles;
       const made = titles.map((t, i) => ({ id: `ai-${Date.now()}-${i}`, title: t }));
       setAiTitles(Object.fromEntries(made.map((m) => [m.id, m.title])));
@@ -725,13 +794,13 @@ export function ContentGuide({ products, drafts, materials, author, aiEnabled, s
     setAiError(null);
     setLoading("body");
     try {
-      const json = await postAi({ step: "body", product_id: product.id, input: aiInput(), picked: aiTitles[id] });
+      const json = await postAi({ step: "body", product_id: product.id, input: aiInput(), picked: aiTitles[id], promo_event_id: usesPromo ? megaSale?.id : undefined });
       const body = GuideBodyResult.parse(json.body);
       const blockWarnings = buildWarnings(
         (json.lintHits as { key: string; text: string; reason: string }[]) ?? [],
         (json.checks as { key: string; action: string; findings: { text: string }[] }[]) ?? [],
       );
-      setSaveNotice(json.checkSaved === false ? "결과물은 「만든 가이드」에 저장했지만, 약기법 검사 기록은 저장하지 못했어요. 아래 주의 내용은 화면에서 확인해 주세요." : null);
+      setSaveNotice(json.checkSaved === false ? "결과물은 「검토 기록」에 저장했지만, 약기법 검사 기록은 저장하지 못했어요. 아래 주의 내용은 화면에서 확인해 주세요." : null);
       setAiDrafts((all) => all.map((d) => (d.id === id ? GuideDraft.parse({ ...d, blocks: body.blocks, hashtags: body.hashtags, gallery: body.gallery }) : d)));
       setWarnings((w) => ({ ...w, [id]: blockWarnings }));
       if (typeof json.id === "string") {
@@ -816,28 +885,44 @@ export function ContentGuide({ products, drafts, materials, author, aiEnabled, s
           {/* 참고 자료: 다른 탭이 만들어 둔 결과를 읽기만 한다 (AI 호출 없음). 화면이 길어지지 않게 접어 둔다 */}
           <details className="rounded-md border p-3 text-sm">
             <summary className="cursor-pointer font-medium">
-              참고 자료 <span className="font-normal text-muted-foreground">· 리뷰 분석 {material.hasReviews ? material.appeals.length : 0}개 · 시장 분석 {material.keywords.length + material.ingredients.length}개</span>
+              참고 자료 <span className="font-normal text-muted-foreground">· 리뷰 소구점 {material.hasReviews ? appeals.length : 0}개 선택 · 시장 분석 {material.keywords.length + material.ingredients.length}개</span>
             </summary>
             <div className="mt-3 grid gap-3 md:grid-cols-2">
               <section className="space-y-1 rounded-md bg-muted p-3">
                 <p className="flex items-center gap-2 font-medium">
                   <span className="rounded border bg-background px-1.5 text-xs">리뷰 분석 탭</span>
-                  리뷰 소구점
+                  리뷰 소구점 <span className="text-xs font-normal text-muted-foreground">눌러서 고르기 · {appeals.length}개 선택</span>
                 </p>
                 {material.hasReviews ? (
                   <ul className="flex flex-wrap gap-1">
-                    {material.appeals.map((a) => (
-                      <li key={a} className="rounded-full bg-background px-2 py-0.5 text-xs">
-                        {a}
-                      </li>
-                    ))}
+                    {material.appeals.map((a) => {
+                      const on = appeals.includes(a);
+                      return (
+                        <li key={a}>
+                          <button
+                            type="button"
+                            aria-pressed={on}
+                            onClick={() => toggleAppeal(a)}
+                            className={`rounded-full border px-2 py-0.5 text-xs ${on ? "border-primary bg-primary text-primary-foreground" : "bg-background text-muted-foreground"}`}
+                          >
+                            {a}
+                          </button>
+                        </li>
+                      );
+                    })}
                   </ul>
                 ) : (
                   <p className="text-xs text-muted-foreground">리뷰 없음 (개발 중 제품). 상세페이지의 리뷰 블록은 뺍니다</p>
                 )}
-                {material.hasReviews && material.droppedAppeals.length > 0 && (
-                  <p className="text-xs text-muted-foreground">약기법상 광고에 쓰지 않는 소구점: {material.droppedAppeals.join(", ")} (근거 자료 없이 저자극을 말할 수 없어요)</p>
-                )}
+                {/* 승인된 일본어 후기가 있으면 그대로 인용한다고 알리고, 없으면 리뷰 분석의 상세페이지용 리뷰(번역 → 약기법 검토 → 팀장 승인)로 보낸다 */}
+                {material.hasReviews &&
+                  (material.approvedQuotes.length > 0 ? (
+                    <p className="text-xs text-muted-foreground">승인된 후기 {material.approvedQuotes.length}개 인용</p>
+                  ) : (
+                    <Link href={`/reviews/${product.id}/translate`} className="inline-block text-xs text-primary underline-offset-4 hover:underline">
+                      상세페이지용 리뷰 만들기 →
+                    </Link>
+                  ))}
               </section>
               <section className="space-y-1 rounded-md bg-muted p-3">
                 <p className="flex items-center gap-2 font-medium">
@@ -880,6 +965,38 @@ export function ContentGuide({ products, drafts, materials, author, aiEnabled, s
                   <p className="text-xs text-muted-foreground">겹치는 성분 없음 (성분 검색 관심도에 없는 카테고리이거나 전성분에 해당 성분이 없어요)</p>
                 )}
               </section>
+              {/* 프로모션 캘린더 (홈 · /calendar). 인스타 · X 일 때만 (메가와리 게시물에 들어간다). 「예상」 일정은 문구에 「開催予定」 (materials.ts pickMegaSales) */}
+              {hasPostType && (
+              <section className="space-y-1 rounded-md bg-muted p-3 md:col-span-2">
+                <p className="flex items-center gap-2 font-medium">
+                  <span className="rounded border bg-background px-1.5 text-xs">프로모션 캘린더</span>
+                  행사
+                  <span className="text-xs font-normal text-muted-foreground">게시물 종류가 「메가와리」일 때 들어가요</span>
+                </p>
+                {material.megaSales.length ? (
+                  <ul className="flex flex-wrap gap-1">
+                    {[...material.megaSales.map((m) => ({ id: m.id, label: `Qoo10 메가와리 ${m.start_date.slice(5).replace("-", "/")}~${m.end_date.slice(5).replace("-", "/")}${m.confirmed ? "" : " (예상)"}` })), { id: "", label: "행사 넣지 않기" }].map((o) => {
+                      const on = o.id === "" ? megaSale === null : megaSale?.id === o.id;
+                      return (
+                        <li key={o.id || "none"}>
+                          <button
+                            type="button"
+                            aria-pressed={on}
+                            onClick={() => setMegaSaleId(o.id)}
+                            className={`rounded-full border px-2 py-0.5 text-xs ${on ? "border-primary bg-primary text-primary-foreground" : "bg-background text-muted-foreground"}`}
+                          >
+                            {o.label}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : (
+                  <p className="text-xs text-muted-foreground">다가오는 Qoo10 메가와리 일정이 캘린더에 없어요. 메가와리 게시물이면 날짜 없이 써요.</p>
+                )}
+                {megaSale && !megaSale.confirmed && <p className="text-xs text-muted-foreground">예상 일정은 문구에 「開催予定」과 「※日程は変更になる場合があります」로 들어가요. 일정이 확정되면 캘린더에서 고친 뒤 다시 만들어 주세요.</p>}
+              </section>
+              )}
             </div>
             <p className="mt-2 text-xs text-muted-foreground">각 탭이 만들어 둔 결과를 읽어 와요.</p>
           </details>
@@ -906,6 +1023,7 @@ export function ContentGuide({ products, drafts, materials, author, aiEnabled, s
             />
             <p className="text-xs text-muted-foreground">제작할 때 방향으로 반영돼요. 부탁하듯 적어도 되지만 답장은 오지 않고, 약기법에 어긋나는 방향(효능 과장 등)은 반영하지 않아요.</p>
             {generated && direction.trim() !== appliedDirection && <p className="text-xs text-muted-foreground">방향을 바꿨어요. 「다시 제작하기」를 누르면 반영돼요.</p>}
+            {generated && appliedAppeals !== null && appeals.join("|") !== appliedAppeals && <p className="text-xs text-muted-foreground">소구점을 바꿨어요. 「다시 제작하기」를 누르면 반영돼요.</p>}
           </div>
           <div className="flex flex-wrap items-center justify-end gap-2">
             <Button type="button" onClick={generate} disabled={detailBlocked || loading !== null}>
@@ -1013,12 +1131,12 @@ export function ContentGuide({ products, drafts, materials, author, aiEnabled, s
                       {Object.entries(warnings[current.id] ?? {}).flatMap(([key, items]) =>
                         items.map((w) => (
                           <li key={`${key}-${w}`}>
-                            {key === "hashtags" ? "해시태그" : `${(blocks.findIndex((b) => b.key === key) + 1) || "-"}. ${blocks.find((b) => b.key === key)?.heading ?? key}`}: {w}
+                            {key === "hashtags" ? "해시태그" : key === "title" ? "제목" : `${(blocks.findIndex((b) => b.key === key) + 1) || "-"}. ${blocks.find((b) => b.key === key)?.heading ?? key}`}: {w}
                           </li>
                         )),
                       )}
                     </ul>
-                    <p className="text-xs text-muted-foreground">「새 검토」에서 문구를 고쳐 다시 판정할 수 있어요.</p>
+                    <p className="text-xs text-muted-foreground">「걸린 문구 검토」에서 문구를 고쳐 다시 판정할 수 있어요.</p>
                   </section>
                 )}
                 <BodyPager
@@ -1026,8 +1144,9 @@ export function ContentGuide({ products, drafts, materials, author, aiEnabled, s
                   blocks={blocks}
                   fill={fill}
                   memos={Object.fromEntries(blocks.map((b) => [b.key, memos[`${current.id}:${b.key}`] ?? ""]))}
-                  onMemo={(blockKey, text) => setMemos((m) => ({ ...m, [`${current.id}:${blockKey}`]: text }))}
+                  onMemo={(blockKey, text) => changeMemo(current.id, blockKey, text)}
                   memoWhere={(blockKey) => memoLocation(channel, blocks, blockKey)}
+                  memoStatus={savedIds[current.id] ? (memoState ? MEMO_STATUS[memoState] : "메모는 자동 저장돼요") : "메모는 가이드가 저장된 뒤부터 저장돼요"}
                 />
 
                 {channel === "qoo10_detail" && <GalleryGuide gallery={current.gallery} />}
@@ -1083,22 +1202,36 @@ export function ContentGuide({ products, drafts, materials, author, aiEnabled, s
         </>
       )}
 
-      {/* 다음 단계: 만든 가이드를 바로 검토로 넘긴다 (탭을 직접 고르지 않아도 흐름이 이어지게) */}
-      {current && loading === null && savedIds[current.id] && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3 text-sm">
-          <span>다음 단계 · 게시 전에 이 문구를 새 검토로 한 번 더 판정하세요.</span>
-          <span className="flex flex-wrap gap-2">
-            {!saved && (
-              <Link href={`/ad-check/guide/history/${savedIds[current.id]}`} className={buttonVariants({ variant: "outline", size: "sm" })}>
-                만든 가이드에서 보기
-              </Link>
-            )}
-            <Link href={`/ad-check?guide=${savedIds[current.id]}`} className={buttonVariants({ size: "sm" })}>
-              이 문구로 새 검토 →
-            </Link>
-          </span>
-        </div>
-      )}
+      {/* 다음 단계: 걸린 문구가 있으면 그 줄만 새 검토로, 없으면 이대로 결재 (2026-10-27). 해시태그는 새 검토로 고칠 수 없어 세지 않는다 */}
+      {current && loading === null && savedIds[current.id] && (() => {
+        const flagged = Object.keys(warnings[current.id] ?? {}).filter((k) => k !== "hashtags").length;
+        return (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3 text-sm">
+            <span>
+              {flagged > 0
+                ? `다음 단계 · 걸린 문구 ${flagged}줄을 문구 검토로 고쳐 주세요. 고친 문구는 「가이드에 반영」으로 이 가이드에 돌아와요.`
+                : "다음 단계 · 자동 검사에서 걸린 문구가 없어요. 이대로 써도 돼요."}
+            </span>
+            <span className="flex flex-wrap gap-2">
+              {!saved && (
+                <Link href={`/ad-check/guide/history/${savedIds[current.id]}`} className={buttonVariants({ variant: "outline", size: "sm" })}>
+                  검토 기록에서 보기
+                </Link>
+              )}
+              {flagged > 0 ? (
+                <Link href={`/ad-check?guide=${savedIds[current.id]}`} className={buttonVariants({ size: "sm" })}>
+                  걸린 문구 검토 →
+                </Link>
+              ) : (
+                // 가이드 결재는 콘텐츠 가이드 상세 아래의 시안 · 결재 패널에서 올린다 (2026-10-26 A안)
+                <Link href={`/ad-check/guide/history/${savedIds[current.id]}#submission`} className={buttonVariants({ size: "sm" })}>
+                  결재 올리기 →
+                </Link>
+              )}
+            </span>
+          </div>
+        );
+      })()}
 
       <div className="flex items-center justify-end gap-2">
         <span className="text-xs text-muted-foreground">
@@ -1121,7 +1254,7 @@ export function ContentGuide({ products, drafts, materials, author, aiEnabled, s
           postTypeLabel={hasPostType ? (POST_TYPES.find((t) => t.id === postType)?.label ?? null) : null}
           author={author}
           title={{ ja: fill(current.title_ja), ko: fill(current.title_ko), reason: current.reason }}
-          appeals={material.hasReviews ? material.appeals : []}
+          appeals={material.hasReviews ? appeals : []}
           keywords={material.keywords}
           blocks={blocks}
           gallery={channel === "qoo10_detail" ? current.gallery : []}

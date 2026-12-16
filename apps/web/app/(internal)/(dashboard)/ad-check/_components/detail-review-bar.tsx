@@ -22,7 +22,8 @@ export function DetailReviewBar({
   initialExpertRequested,
   canApprove,
 }: DetailReviewBarProps) {
-  const [status, setStatus] = useState<ReviewStatus>(initialStatus);
+  // 상태는 예전에 정한 것을 보여 주기만 한다 (승인 · 반려는 결재함)
+  const status = initialStatus;
   const [expertRequested, setExpertRequested] = useState(initialExpertRequested);
   const [note, setNote] = useState(initialNote);
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
@@ -49,6 +50,7 @@ export function DetailReviewBar({
   return (
     <ReviewBar
       finalText={initialFinalText}
+      showFinalText={false}
       note={note}
       onNoteChange={setNote}
       status={status}
@@ -56,16 +58,11 @@ export function DetailReviewBar({
       canApprove={canApprove}
       saveState={saveState}
       saveError={saveError}
-      onStatusChange={(nextStatus) => {
-        setStatus(nextStatus);
-        void persist(nextStatus, expertRequested, note);
-      }}
       onExpertToggle={() => {
         const nextExpert = !expertRequested;
         setExpertRequested(nextExpert);
         void persist(status, nextExpert, note);
       }}
-      onReset={() => { setStatus("pending"); setExpertRequested(false); void persist("pending", false, note); }}
       onSaveNote={() => void persist(status, expertRequested, note)}
     />
   );

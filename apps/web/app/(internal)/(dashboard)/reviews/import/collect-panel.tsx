@@ -7,6 +7,7 @@ import Link from "next/link";
 import { type ReactNode, useState } from "react";
 import { Button } from "@/components/ui/button";
 import type { CollectProject } from "@/lib/data/collection";
+import { STALE_RUNNING_MS } from "@/lib/schemas/collection";
 import { cn } from "@/lib/utils";
 import { Conditions } from "./collect-conditions";
 import { conditionText, METHOD, n, needsSave, STEPS, TEXT } from "./collect-options";
@@ -26,9 +27,11 @@ import {
 } from "./import-parts";
 import { IMPORT_PLATFORMS } from "./import-platforms";
 import { useCollection } from "./use-collection";
+import { useReportMaking } from "./use-report-making";
 
 function CollectPanel({ project, picker }: { project: CollectProject; picker: ReactNode }) {
   const c = useCollection(project);
+  const making = useReportMaking();
   const { form, view, status, busy, selected } = c;
 
   const rows = view && (view.run.status === "ready" || view.run.status === "saved") ? view.rows : null;
@@ -42,6 +45,15 @@ function CollectPanel({ project, picker }: { project: CollectProject; picker: Re
   const upTo = chosen.reduce((sum, r) => sum + r.newCount, 0); // 이번에 새로 저장될 리뷰 수 (이미 저장된 것은 이미 뺀 값이다)
   const savedRows = rows?.filter((r) => (r.savedNow ?? 0) > 0) ?? [];
   const savedTotal = view?.run.savedCount ?? savedRows.reduce((sum, r) => sum + (r.savedNow ?? 0), 0);
+
+  // 요청을 만든 지 얼마나 됐는지. 대기(queued)는 수집기가 아직 집어 가지 않은 것, 수집 중(running)은 읽는 중이다
+  const waitSec = view ? Math.max(0, Math.floor((c.now - new Date(view.run.createdAt).getTime()) / 1000)) : 0;
+  const waitText = waitSec < 60 ? `${waitSec}초` : `${Math.floor(waitSec / 60)}분`;
+  const queued = status === "queued";
+  // 수집 중인데 소식이 10분 넘게 없으면 수집기가 꺼진 것이다. 이때는 취소할 수 있다
+  const idleSec = view ? Math.max(0, Math.floor((c.now - new Date(view.run.updatedAt).getTime()) / 1000)) : 0;
+  const stalled = status === "running" && idleSec * 1000 >= STALE_RUNNING_MS;
+  const cancellable = queued || stalled;
 
   const condBar = (action: ReactNode) => (
     <SummaryBar action={action}>
@@ -96,7 +108,7 @@ function CollectPanel({ project, picker }: { project: CollectProject; picker: Re
             <ul className="mt-2 list-disc space-y-1 pl-4">
               <li>{platform ? METHOD[platform.id] : null}</li>
               <li>이미 저장한 리뷰는 건너뛰고, 아직 없는 리뷰만 별점마다 새로 가져와요.</li>
-              <li>별점이 낮아도 배송·누락 같은 제품 외 불만일 수 있어요. 이 리뷰를 AI가 가려내는 기능은 아직 연결 전이에요.</li>
+              <li>별점이 낮아도 배송·누락 같은 제품 외 불만일 수 있어요. 저장하면 AI가 이런 리뷰를 가려내서 분석에서 빼요.</li>
             </ul>
           </details>
         </>
@@ -105,14 +117,55 @@ function CollectPanel({ project, picker }: { project: CollectProject; picker: Re
       {view && c.waiting && (
         <>
           {condBar(
-            <Button variant="outline" size="sm" onClick={c.reset} disabled={busy !== null || status === "running"} title={status === "running" ? "읽기 시작한 요청은 끝난 뒤에 정리할 수 있어요" : undefined}>
+            <Button variant="outline" size="sm" onClick={c.reset} disabled={busy !== null || !cancellable} title={!cancellable ? "수집기가 읽는 중이라 끝난 뒤에 정리할 수 있어요" : undefined}>
               {busy === "reset" ? "취소하는 중…" : "요청 취소"}
             </Button>,
           )}
+          {c.restored && (
+            <div className="flex flex-wrap items-center gap-3 rounded-lg border border-status-pending/40 bg-status-pending/5 px-4 py-3 text-sm">
+              <p className="min-w-0 flex-1">
+                <b className="font-medium">이전에 보낸 요청이 남아 있어요</b> ({waitText} 전). {queued ? "아직 시작되지 않았어요. 다른 조건으로 하려면 취소하고 새로 정해 주세요." : stalled ? `수집기가 멈춘 것 같아요 (${Math.floor(idleSec / 60)}분째 소식이 없어요). 취소하고 새로 정해 주세요.` : "이미 읽기 시작해서 끝난 뒤에 정리할 수 있어요."}
+              </p>
+              {cancellable && (
+                <Button size="sm" onClick={c.reset} disabled={busy !== null}>
+                  {busy === "reset" ? "취소하는 중…" : "취소하고 새로 정하기"}
+                </Button>
+              )}
+            </div>
+          )}
           <section className="flex min-h-[420px] flex-col items-center justify-center gap-3.5 rounded-xl border p-10 text-center">
             <Spinner className="size-11" />
-            <h2 className="text-xl font-semibold">{platformLabel}에서 경쟁 제품 리뷰를 읽고 있어요. 몇 분 정도 걸려요.</h2>
-            <p className="text-sm text-muted-foreground">이 창을 닫아도 계속 진행돼요. 편하게 다른 작업 보다가 돌아와 주세요.</p>
+            {queued ? (
+              <>
+                <h2 className="text-xl font-semibold">수집기가 요청을 집어 가길 기다리고 있어요 · {waitText}</h2>
+                <p className="text-sm text-muted-foreground">요청은 저장됐어요. 수집기가 시작되면 &lsquo;읽고 있어요&rsquo;로 바뀌어요. 이 창을 닫아도 요청은 남아 있어요.</p>
+                {waitSec >= 60 && (
+                  <div className="space-y-2 rounded-lg border border-status-pending/40 bg-status-pending/5 px-4 py-3 text-sm">
+                    <p>1분이 넘도록 시작되지 않았어요. 수집기가 켜져 있는지 확인하거나 다시 깨워 보세요.</p>
+                    <Button size="sm" onClick={() => c.wake()} disabled={busy !== null}>
+                      수집기 다시 깨우기
+                    </Button>
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <h2 className="text-xl font-semibold">{platformLabel}에서 경쟁 제품 리뷰를 읽고 있어요 · {waitText} 경과</h2>
+                {view.run.progress && (
+                  <div className="w-full max-w-md space-y-1.5">
+                    <p className="text-lg font-medium tabular-nums">
+                      제품 {view.run.progress.done} / {view.run.progress.total}개 읽었어요
+                    </p>
+                    <div className="h-2 overflow-hidden rounded-full bg-muted" role="progressbar" aria-valuemin={0} aria-valuemax={view.run.progress.total} aria-valuenow={view.run.progress.done}>
+                      <div className="h-full rounded-full bg-foreground transition-all" style={{ width: `${view.run.progress.total > 0 ? Math.min(100, Math.round((view.run.progress.done / view.run.progress.total) * 100)) : 0}%` }} />
+                    </div>
+                    {view.run.progress.note && <p className="truncate text-xs text-muted-foreground" lang="ja">방금 마친 제품: {view.run.progress.note}</p>}
+                  </div>
+                )}
+                <p className="text-sm text-muted-foreground">제품 하나에 1분쯤 걸려서 몇 분에서 수십 분이 걸려요. 이 창을 닫아도 계속 진행돼요. 편하게 다른 작업 보다가 돌아와 주세요.</p>
+              </>
+            )}
+            {c.wakeNote && <p className="text-sm text-muted-foreground">{c.wakeNote}</p>}
           </section>
           {errorBox}
         </>
@@ -144,7 +197,7 @@ function CollectPanel({ project, picker }: { project: CollectProject; picker: Re
           />
           {errorBox}
           <ActionBar sticky label="체크한 제품" value={chosen.length > 0 ? `${chosen.length}개 제품 · 새 리뷰 ${n(upTo)}건` : "저장할 제품에 체크해 주세요"} note="이미 저장된 리뷰는 다시 저장하지 않아요">
-            <Button className={bigButtonClass} onClick={c.save} disabled={busy !== null || chosen.length === 0}>
+            <Button className={bigButtonClass} onClick={() => c.save(() => void making.start())} disabled={busy !== null || chosen.length === 0}>
               {busy === "save" ? "저장하는 중…" : `${n(upTo)}건 저장하기`}
             </Button>
           </ActionBar>
@@ -153,8 +206,8 @@ function CollectPanel({ project, picker }: { project: CollectProject; picker: Re
 
       {view && rows && saved && (
         <>
-          <SavedPanel title={`리뷰 ${n(savedTotal)}건을 저장했어요`} sub={`경쟁 제품 ${savedRows.length}개 · 지금 AI가 리뷰를 읽고 리포트를 만들고 있어요.`}>
-            <MakingReport />
+          <SavedPanel title={`리뷰 ${n(savedTotal)}건을 저장했어요`} sub={`경쟁 제품 ${savedRows.length}개 · 저장한 리뷰로 리포트를 만들어요.`}>
+            <MakingReport making={making.state} onRetry={making.retry} reportHref="/reviews" />
             <div className="border-t border-status-approved/40 pt-4">
               <NextSteps>
                 <Link href="/reviews" className={cn(moveLinkClass, "text-[15px]")}>

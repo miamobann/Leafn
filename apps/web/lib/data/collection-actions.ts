@@ -3,8 +3,10 @@
 // 플랫폼 수집 화면의 쓰기 함수 (Server Action). 로그인한 사용자의 세션으로 쓰므로 RLS가 워크스페이스를 가른다.
 // 수집 자체는 여기서 하지 않는다: queued 요청만 만들면 수집기(일꾼)가 집어 가서 ready(미리보기)로 만든다 (collectors/collect_to_db.py).
 // 저장은 DB의 save_collection_run()이 한다 (미리보기 → products · reviews).
+import { revalidatePath } from "next/cache";
 import { z } from "zod";
-import { CollectionRunRow, StartCollectionInput } from "@/lib/schemas/collection";
+import { dispatchCollector } from "@/lib/external/github-actions";
+import { CollectionRunRow, STALE_RUNNING_MS, StartCollectionInput } from "@/lib/schemas/collection";
 import { createClient } from "@/lib/supabase/server";
 import { buildCollectionView, type CollectionView, getOpenCollection, RUN_COLUMNS } from "./collection";
 import { getMyWorkspace } from "./workspace";
@@ -60,6 +62,26 @@ export async function startCollection(raw: StartCollectionInput): Promise<Action
   return { ok: true, data: await buildCollectionView(supabase, data) };
 }
 
+/**
+ * 대기 중인 요청을 수집기가 집어 가도록 GitHub Actions를 실행시킨다 (collect.yml).
+ * 「경쟁 제품 찾기」 직후와 「수집기 다시 깨우기」 버튼이 부른다. 이미 수집 중이거나 끝난 요청이면 아무것도 하지 않는다.
+ * notice가 있으면 화면에 보여 준다 (실행시키지 못했을 때의 안내).
+ */
+export async function wakeCollector(runId: string): Promise<ActionResult<{ woke: boolean; notice: string | null }>> {
+  const id = z.string().min(1).safeParse(runId);
+  if (!id.success) return fail("수집 요청이 올바르지 않아요.");
+  const mine = await getMyWorkspace();
+  if (!mine) return fail("워크스페이스가 없어요. 먼저 로그인하고 워크스페이스를 만들어 주세요.");
+  const { run } = await loadRun(id.data);
+  if (!run) return fail("수집 요청이 사라졌어요. 다시 불러와 주세요.");
+  if (run.status !== "queued") return { ok: true, data: { woke: false, notice: null } };
+
+  const res = await dispatchCollector();
+  if (res.ok) return { ok: true, data: { woke: true, notice: null } };
+  if (res.reason === "not_configured") return { ok: true, data: { woke: false, notice: "자동 실행이 아직 설정되지 않았어요. 수집기를 켜 둔 PC가 있어야 요청을 가져가요." } };
+  return { ok: true, data: { woke: false, notice: res.message } };
+}
+
 /** 화면을 열 때: 이 우리 제품의 가장 최근 미리보기를 되살린다. 없으면 null */
 export async function restoreCollection(ownProductId: string): Promise<ActionResult<CollectionView | null>> {
   return { ok: true, data: await getOpenCollection(z.string().min(1).parse(ownProductId)) };
@@ -94,6 +116,8 @@ export async function saveCollection(runId: string, keepIds: string[]): Promise<
 
   const saved = await supabase.rpc("save_collection_run", { p_run_id: run.id });
   if (saved.error) return fail(`저장하지 못했어요: ${saved.error.message}`);
+  // 새 경쟁 제품·리뷰가 리뷰 리포트·소구점 비교·시장 분석에 바로 보이게 화면 캐시를 비운다 (새로고침 없이)
+  revalidatePath("/", "layout");
   const after = await loadRun(run.id);
   if (!after.run) return fail("저장은 끝났지만 결과를 불러오지 못했어요.");
   return { ok: true, data: await buildCollectionView(after.supabase, after.run) };
@@ -101,8 +125,20 @@ export async function saveCollection(runId: string, keepIds: string[]): Promise<
 
 /** 저장하지 않고 닫기: 요청을 지운다 (제품별 결과와 임시 리뷰도 함께 지워진다) */
 export async function discardCollection(runId: string): Promise<ActionResult<null>> {
+  const id = z.string().min(1).parse(runId);
   const supabase = await createClient();
-  const { error } = await supabase.from("collection_runs").delete().eq("id", z.string().min(1).parse(runId)).in("status", ["queued", "ready", "failed"]);
+  // 수집 중(running)인 요청은 수집기가 꺼진 것이 확실할 때(오래 소식이 없을 때)만 지운다. 수집기가 읽는 동안 지우면 결과가 갈 곳이 없다
+  const cutoff = new Date(Date.now() - STALE_RUNNING_MS).toISOString();
+  const { data, error } = await supabase
+    .from("collection_runs")
+    .delete()
+    .eq("id", id)
+    .or(`status.in.(queued,ready,failed),and(status.eq.running,updated_at.lt.${cutoff})`)
+    .select("id");
   if (error) return fail(`지우지 못했어요: ${error.message}`);
+  if (data.length === 0) {
+    const { data: still } = await supabase.from("collection_runs").select("status").eq("id", id).maybeSingle();
+    if (still?.status === "running") return fail("수집기가 아직 읽고 있어요. 소식이 10분 넘게 없으면 취소할 수 있어요.");
+  }
   return { ok: true, data: null };
 }

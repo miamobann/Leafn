@@ -25,7 +25,7 @@
 | 고정 값 목록 | Postgres enum 대신 `text` + `check (... in (...))` |
 | 이름 | 테이블은 복수형 snake_case, FK는 `<단수>_id` |
 
-## 2. 테이블 (26개)
+## 2. 테이블 (31개)
 
 ### 기반 (`20261022082907_base_workspaces.sql`)
 
@@ -57,7 +57,7 @@
 | --- | --- | --- |
 | `reviews` | product_id → products, source (`cosme` · `rakuten` · `qoo10` · `oliveyoung` · `csv`), external_id, lang (`ko` · `ja`), rating, rating_scale, body, **body_ko** (일본어 리뷰의 한국어 번역), reviewer_attrs `jsonb`, posted_at, raw, collected_at, **excluded_reason** | `unique (workspace_id, source, external_id)`. excluded_reason이 있으면(배송·파손 등 제품 외 불만) 분석·집계에서 뺀다 |
 | `review_analyses` | review_id → reviews (unique), sentiment, keywords `jsonb` [{text, category}], pain_points, repurchase_factors, topics `jsonb`, model, prompt_version | 리뷰 한 건 = 분석 한 행 |
-| `collection_runs` | created_by, platform_id, category, own_product_id, top_n, **stars** `smallint[]`(가져올 별점), max_star, review_limit(별점마다), status (`queued` · `running` · `ready` · `saved` · `failed`), error, started_at·finished_at·saved_at, saved_count | 화면의 "경쟁 제품 불러오기" 요청. 수집기(`--worker`)가 집어 간다 |
+| `collection_runs` | created_by, platform_id, category, own_product_id, top_n, **stars** `smallint[]`(가져올 별점), max_star, review_limit(별점마다), status (`queued` · `running` · `ready` · `saved` · `failed`), error, started_at·finished_at·saved_at, saved_count, **progress_total · progress_done · progress_note** | 화면의 "경쟁 제품 불러오기" 요청. 수집기(`--worker`)가 집어 간다. progress_*는 수집 중 "제품 N / M개" 표시(null이면 숫자 없이 표시)이고, 갱신할 때 updated_at이 바뀌어 멈춘 요청 판정(`fail_stale_runs`)이 updated_at 기준이다 |
 | `collection_run_products` | run_id → collection_runs, rank, external_id, brand, title, url, status, read_count, skipped_known, stop_reason, site_total_count, site_low_count, site_low_count_exact, star_counts `jsonb`, saved_count, product_id | 요청 하나의 랭킹 상품별 진행 |
 | `collection_staged_reviews` | run_product_id → collection_run_products, external_id, lang, rating, body, body_ko, raw, excluded_reason | 저장 전 임시 리뷰. `save_collection_run()`이 products·reviews·product_competitors로 옮긴다 |
 | `collection_run_skipped` | run_id, rank, external_id, title, reason (`set` · `multi_type` · `not_toner`) | 수집에서 뺀 랭킹 상품과 이유 |
@@ -70,9 +70,9 @@
 
 | 테이블 | 핵심 칸 | 비고 |
 | --- | --- | --- |
-| `ad_checks` | created_by (기본 auth.uid()), source (`manual` · `content_guide`), input_text, input_lang, usage, product_category, product_id, promo_event_id, overall_risk, overall_action (`must_fix` · `should_fix` · `expert` · `ok`), review_status (`pending` · `approved` · `rejected`), reviewer_id, reviewer_note, reviewed_at, final_text, is_expert_review_requested, model, prompt_version, deleted_at | 판정할 때 자동 저장. 새 행은 `pending`으로만 시작. 승인·반려(update)는 **owner만**. 삭제 = 숨김(`deleted_at`), delete 정책 없음 |
+| `ad_checks` | created_by (기본 auth.uid()), source (`manual` · `content_guide`), input_text, input_lang, usage, product_category, product_id, promo_event_id, overall_risk, overall_action (`must_fix` · `should_fix` · `expert` · `ok`), review_status (`pending` · `approved` · `rejected`), reviewer_id, reviewer_note, reviewed_at, final_text, is_expert_review_requested, model, prompt_version, deleted_at, content_guide_id → content_guides (만든 가이드에서 온 검토) | 판정할 때 자동 저장. 새 행은 `pending`으로만 시작. 승인·반려(update)는 **owner만**. 삭제 = 숨김(`deleted_at`), delete 정책 없음 |
 | `ad_check_lines` | ad_check_id → ad_checks, line_index, block_key, original, action, findings `jsonb`, ingredient_check, translated_text, back_translation_ko, localized_note | 검토 한 건의 줄별 판정. update는 owner만, delete 정책 없음 |
-| `content_guides` | created_by, product_id, promo_event_id, channel (`qoo10_detail` · `instagram` · `x` · `banner`), post_type (`general` · `mega_sale` · `season`), input·title·body·lint_hits `jsonb`, ad_check_id, model, prompt_version | 콘텐츠 제작 가이드 결과물. 작성자 = 로그인 사용자로 강제. update·delete는 owner만 |
+| `content_guides` | created_by, product_id, promo_event_id, channel (`qoo10_detail` · `instagram` · `x` · `banner`), post_type (`general` · `mega_sale` · `season`), input·title·body·lint_hits `jsonb`, ad_check_id, parent_id → content_guides (수정본의 원본), memos `jsonb` (블록별 메모), model, prompt_version | 콘텐츠 제작 가이드 결과물. 작성자 = 로그인 사용자로 강제. update·delete는 owner만. 메모는 멤버 누구나 `set_content_guide_memos()` 함수로 memos 칸만 바꾼다. 수정본은 새 행(원본은 남김) |
 
 | `review_translations` | created_by (기본 auth.uid()), review_id → reviews (unique), ad_check_id → ad_checks, text_ja, status (`draft` · `approved`), updated_at | 국내 리뷰 한 건의 일본어 번역(상세페이지용, F). 번역은 광고 검토 AI가 낸 `ad_check_lines.translated_text`이고, 번역 한 건마다 `ad_checks` 한 건(source `manual`, usage `detail_page`)이 함께 생긴다. 승인 상태는 그 검토의 `review_status`가 기준(owner가 광고 검토 화면에서 변경). 멤버가 읽기·쓰기·삭제. 리뷰를 지우면 번역도 함께 지워지고, 검토를 지우면 `ad_check_id`만 null |
 
@@ -84,6 +84,7 @@
 | --- | --- | --- |
 | `trend_snapshots` | source (`rakuten_ranking` · `qoo10_ranking`), category, captured_at, data `jsonb` | 팀 데이터 (초안의 "공용" 안은 쓰지 않았다). 데모는 `qoo10_ranking` |
 | `search_snapshots` | engine (`google_autocomplete` · `google_trends`), seed, gl, hl, captured_at, suggestions `jsonb` [{value, position, relevance}] | SerpApi 결과 |
+| `sns_trend_analyses` | created_by, category, videos `jsonb` (입력 링크·메모 + Apify 영상 정보), result `jsonb` (니즈·키워드·버린 수·analyzed_at), model, prompt_version | TikTok 영상 분석 한 번 = 한 행. 화면은 카테고리마다 최신 행 (2026-10-26) |
 | `geo_snapshots` | engine (`chatgpt` · `claude` · `gemini` · `perplexity`), model, prompt_version, category, query, query_concern, run_index, answer, brands_mentioned `text[]`, brand_mentions·citations·keywords `jsonb`, captured_at | AI 검색 응답 측정 |
 
 ### 캘린더 (`20261023030000_launch.sql`, 2026-10-23 확정)
@@ -96,24 +97,40 @@
 | `promo_milestones` | promo_event_id, label, due_date, done_at | 행사 하나의 준비 마감들. `(promo_event_id, workspace_id)` 복합 FK. 화면의 "준비 마감"은 가장 이른 미완료 마감이다 (칸 `prep_due_date`는 두지 않음) |
 | `platform_notes` | platform_id, status (`reviewing` · `preparing` · `live`), strengths, audience, fees_note, fees_source_url, fees_checked_at, memo, updated_by | `unique (workspace_id, platform_id)`. **화면 없음** (플랫폼별 강점 화면 제거). 확장용으로 남긴다 |
 
-캘린더의 추가·마감 변경은 아직 DB에 저장하지 않는다 (`lib/data/launch-actions.ts`).
+캘린더의 행사·준비 마감 추가·수정·삭제와 완료 체크는 `lib/data/launch-actions.ts`가 저장한다.
+
+- 시작 데이터: `supabase/seeds/promo_events_demo.sql`(시연용 더미 행사 6건 + 준비 마감 25건, `lib/mock/promo-events.ts`와 같은 내용. 2026-10-26 총괄 결정). 시연 뒤에는 화면에서 고치거나 지운다.
 
 ### 소비자 설문 (`20261023030815_survey.sql`)
 
 | 테이블 | 핵심 칸 | 비고 |
 | --- | --- | --- |
 | `surveys` | public_slug (unique), title_ja, questions `jsonb`, is_open | 공개 링크 → 어느 팀 설문인지 찾는 용도. 열린 설문은 누구나 읽는다 |
-| `survey_responses` | survey_id, answers `jsonb`, age_group, skin_type (`dry` · `oily` · `combo` · `inner_dry` · `normal`), is_sensitive, score_* 4개, concerns, source(유입 경로), consent_at, consent_version, locale | anon은 열린 설문에 insert만. 18세 이상·동의한 응답만 |
+| `survey_responses` | survey_id, answers `jsonb`, age_group, skin_type (`dry` · `oily` · `combo` · `inner_dry` · `normal`), is_sensitive, score_* 4개, concerns, concern_other(기타 직접 입력), concern_other_ko(그 한국어 번역, null = 번역 전), source(유입 경로), consent_at, consent_version, locale | anon은 열린 설문에 insert만. 18세 이상·동의한 응답만 |
 | `survey_minor_counts` | survey_id, count_date, count | 18세 미만은 답을 저장하지 않고 날짜별 수만 센다 (`record_survey_minor()`) |
-| `survey_reco_events` | survey_id, product_line, event (`shown` · `buy_click` · `notify_open`), skin_type | 추천 노출·구매 클릭. anon insert만 |
+| `survey_reco_events` | survey_id, product_line, event (`shown` · `buy_click` · `notify_open`), skin_type, source(유입 경로, null = 없음) | 추천 노출·구매 클릭·출시 예정 화면 열기 횟수. `notify_open`은 알림 신청이나 고유 인원 수가 아니다. anon insert만 |
 
 공개 설문 제출은 아직 보내지 않는다 (`app/(public)/survey/_lib/submit.ts`). 집계 화면은 DB를 읽는다.
+
+### 탭별 시안 · 팀장 결재 · AI 분석 (`20261025115007_team_approval.sql` 및 후속 무결성 마이그레이션)
+
+설계와 결정의 이유는 [team-approval-ai-analysis.md](team-approval-ai-analysis.md). Zod는 `lib/schemas/submission.ts`, `lib/schemas/ai-analysis.ts`.
+
+| 테이블 | 핵심 칸 | 비고 |
+| --- | --- | --- |
+| `member_tabs` | user_id, tab (`market` · `review` · `ad`), granted_by | 멤버별 담당 탭. `(workspace_id, user_id)` → workspace_members 복합 FK라 팀에서 나가면 같이 지워진다. 주고 거두기는 owner만. owner는 행이 없어도 모든 탭 담당 (`has_tab()`) |
+| `tab_submissions` | project_id, product_id (비우면 프로젝트 전체, 시장 분석만), tab, title, owner_id, approved_version_id → submission_versions, status (`draft` · `in_review` · `approved` · `rejected`), deleted_at | 시안 = 제품 × 탭 한 칸. 같은 칸에 숨기지 않은 시안은 하나 (`nulls not distinct` 부분 unique). 판매 중 제품만 (insert 트리거). status는 함수가 버전 상태로 다시 계산한다 |
+| `submission_versions` | submission_id, version_no, author_id, summary(한 줄 결론), body `jsonb`(탭별 스냅샷), evidence `jsonb` [{kind, id}], data_as_of, note, status (`draft` · `submitted` · `approved` · `rejected` · `withdrawn`), submitted_at, deleted_at | 번호는 insert 트리거가 매긴다. 광고 근거는 같은 팀·제품만 허용한다. 제출 후 내용 수정 불가, 승인본·AI 입력 버전은 숨김 불가 |
+| `submission_reviews` | version_id, reviewer_id, decision (`approved` · `rejected`), reason(반려면 필수), is_self_review, decided_at | 결재 기록. `decide_version()`으로만 쓰고 지우지 않는다 |
+| `ai_analyses` | project_id, product_id, title, input_version_ids `uuid[]`, result `jsonb`, summary, model, prompt_version, created_by, lead_checked_by, lead_checked_at, deleted_at | 입력은 같은 팀·프로젝트·제품의 승인된 버전만. 결과 저장은 인증된 서버 작업의 service role만, 멤버는 읽기만. 팀장 확인 전이면 화면에 라벨 |
+
+- 시안이 있는 프로젝트·제품은 지우지 못한다 (복합 FK, on delete 기본값). 결재 기록을 지키기 위해서다.
+- 상태 바꾸기는 함수로만 한다: `submit_version()`, `withdraw_version()`, `decide_version()`, `hide_version()`, `hide_submission()`, `check_ai_analysis()`, `hide_ai_analysis()`. 시안 결재는 원본 `ad_checks`의 약기법 검토 상태를 바꾸지 않는다.
 
 ## 3. 아직 없는 테이블
 
 | 테이블 | 상태 |
 | --- | --- |
-| `member_tabs`, `tab_submissions`, `submission_versions`, `submission_reviews`, `ai_analyses` | 탭별 시안·팀장 결재·AI 분석. **설계 확정, 미구현** ([team-approval-ai-analysis.md](team-approval-ai-analysis.md) 5장). 1단계 PR에서 만들고 이 문서에 옮긴다 |
 | `platforms` | slug 기준표. 만들면 `platform_id` 칸들에 FK를 새 마이그레이션으로 추가한다 (칸 이름은 그대로) |
 | `activity_log` | 홈 활동 기록. 지금은 실제 모드에서 표시하지 않는다 |
 | `review_insights` | 만들지 않기로 함 (계산값) |
@@ -121,7 +138,8 @@
 ## 4. 관계 요약
 
 ```
-workspaces ─┬─ workspace_members ── profiles (= auth.users)
+workspaces ─┬─ workspace_members ──┬─ profiles (= auth.users)
+            │                      └─ member_tabs
             ├─ projects ── products (project_id, 자사)
             ├─ products ──┬─ product_competitors (자사 ↔ 경쟁)
             │             ├─ reviews ── review_analyses
@@ -132,13 +150,13 @@ workspaces ─┬─ workspace_members ── profiles (= auth.users)
             ├─ promo_events ──┬─ promo_milestones
             │                 └─ ad_checks · content_guides (promo_event_id)
             ├─ platform_notes
-            ├─ trend_snapshots · search_snapshots · geo_snapshots
-            └─ surveys ──┬─ survey_responses
-                         ├─ survey_minor_counts
-                         └─ survey_reco_events
-
-(다음) projects/products ── tab_submissions ── submission_versions ── submission_reviews
-                              └── ai_analyses (input_version_ids)
+            ├─ trend_snapshots · search_snapshots · geo_snapshots · sns_trend_analyses
+            ├─ surveys ──┬─ survey_responses
+            │            ├─ survey_minor_counts
+            │            └─ survey_reco_events
+            └─ projects · products ──┬─ tab_submissions ── submission_versions ── submission_reviews
+                                     │                     (evidence → reviews · products · ad_checks · trend_snapshots)
+                                     └─ ai_analyses (input_version_ids → submission_versions)
 ```
 
 ## 5. RLS 패턴
@@ -162,8 +180,12 @@ create policy "members delete" on products for delete using (is_member(workspace
 - `content_guides`: update·delete는 `is_owner`, 작성자 = 로그인 사용자 (restrictive 정책)
 - `surveys`: 열린 설문은 누구나 읽기. `survey_responses`·`survey_reco_events`는 anon insert(열린 설문일 때)만, 읽기는 멤버
 - 수집기(Python)는 service role 키로 RLS를 우회해 쓴다. 대신 `workspace_id`를 코드에서 꼭 넣는다
-
-(다음) 결재 공통 층은 `has_tab(ws, tab)`(담당 탭인지, owner는 항상 true)을 더한다.
+- 결재 공통 층은 `has_tab(ws, tab)`(담당 탭인지, owner는 항상 true)을 더한다. 읽기는 멤버 모두이되, 버전과 결재 기록은 팀장만 전부 읽는다 (아래). 쓰기는 이렇게 좁힌다:
+  - `member_tabs`: insert·delete는 owner
+  - `tab_submissions`: insert는 담당 탭에서 본인 이름으로. update·delete 정책 없음 (함수로만)
+  - `submission_versions`: 읽기는 owner 전부, 팀원은 자기 버전과 승인본만 (`20261026180000`, 결재함은 팀장만). insert는 담당 탭의 숨기지 않은 시안에 본인 이름으로, update는 임시 버전만 작성자(담당 탭일 때)나 owner. delete 정책 없음
+  - `submission_reviews`: 읽기는 owner 전부, 팀원은 읽을 수 있는 버전(자기 버전 · 승인본)의 기록만. 쓰기 정책 없음 (`decide_version()`으로만)
+  - `ai_analyses`: 멤버는 읽기만. insert는 서버의 service role로만, 팀장 확인·숨김은 함수로만
 
 ## 6. 마이그레이션 파일 (적용 순서)
 
@@ -186,8 +208,18 @@ create policy "members delete" on products for delete using (is_member(workspace
 | `20261024104911_projects_products.sql` | projects, products에 project_id · sale_status · skin_line |
 | `20261024130000_create_ad_checks.sql` | ad_checks, ad_check_lines, content_guides |
 | `20261024172221_harden_ad_review_writes.sql` | 광고 검토 쓰기 권한을 owner로, 작성자 기본값 |
+| `20261025115007_team_approval.sql` | member_tabs, tab_submissions, submission_versions, submission_reviews, ai_analyses, `has_tab()`, 상태 바꾸기 함수 |
+| `20261026102012_ad_submission_integrity.sql` | 광고 시안 근거의 제품 일치 검사, 결재와 원본 광고 검토 상태 분리 |
+| `20261026102117_ai_analysis_trusted_writes.sql` | AI 결과 직접 insert 차단, 승인본의 프로젝트·제품 일치 검사 |
 | `20261026140000_create_review_translations.sql` | review_translations (상세페이지용 리뷰 번역) |
 | `20261026150000_products_add_title_ai.sql` | products.title_ai (AI가 정리한 제품명) |
+| `20261026160000_survey_concern_other_ko.sql` | survey_responses.concern_other_ko ('기타' 고민의 한국어 번역) |
+| `20261026170000_survey_reco_events_source.sql` | survey_reco_events.source (추천 기록의 유입 경로) |
+| `20261026180000_content_guides_revision_memos.sql` | content_guides.parent_id (수정본) · memos (블록별 메모), set_content_guide_memos() |
+| `20261026190000_owner_only_approval_reads.sql` | 결재함은 팀장만: 팀원은 자기 버전 · 승인본과 그 결재 기록만 읽기, 버전 번호 트리거를 security definer로 |
+| `20261026200000_ad_checks_content_guide.sql` | ad_checks.content_guide_id (만든 가이드에서 온 검토 → 검토 상세에서 「이 가이드에 반영」) |
+| `20261026210000_collection_runs_progress.sql` | collection_runs.progress_total · progress_done · progress_note (수집 진행 "제품 N / M개") |
+| `20261026220000_create_sns_trend_analyses.sql` | sns_trend_analyses (SNS 영상 분석 결과 저장) |
 
 새 파일은 `npx supabase migration new <이름>`으로 만들고, 원격 적용은 DB 관리자(Min)가 한다 (DB_RULES 6장).
 

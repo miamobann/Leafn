@@ -15,10 +15,11 @@ import { mock } from "@/lib/mock";
 import type { ReviewStatus, Lang, Sentiment } from "@/lib/schemas/common";
 import { AdCheckLineRow, type AdCheckSource } from "@/lib/schemas/ad-check";
 import { ContentGuideRow } from "@/lib/schemas/content-guide";
-import { ProjectProduct, StageKey } from "@/lib/schemas/project";
+import { guideSlots } from "@/app/(internal)/(dashboard)/ad-check/_lib/guide-to-review";
+import { ProjectProduct } from "@/lib/schemas/project";
 import type { TrendSource } from "@/lib/schemas/trend";
 import { APPEAL_MAX_RATING, buildAppealComparison, reviewProductRank } from "./appeal";
-import { importedSnapshots, importedSnsVideos } from "./market-imports";
+import { analysisToResult, SnsTrendAnalysisRow, type SnsTrendResult } from "@/lib/schemas/market";
 
 export async function getWorkspace() {
   if (await dataContext()) return (await getMyWorkspace())!.workspace;
@@ -105,6 +106,20 @@ export async function getReviewTranslations(productId: string) {
   return mock.reviewTranslations.filter((t) => reviewIds.has(t.review_id));
 }
 
+/** 리뷰 탭의 상세페이지용 번역이 만든 검토 id (review_translations.ad_check_id). 검토 이력에서 「리뷰」로 구분해 보여 준다 */
+export async function getReviewTranslationCheckIds(): Promise<Set<string>> {
+  if (await dataContext()) {
+    const rows = (await readRows("review_translations").catch(missingTableOnly)) ?? [];
+    return new Set(
+      rows.flatMap((row) => {
+        const parsed = ReviewTranslation.safeParse(row);
+        return parsed.success && parsed.data.ad_check_id ? [parsed.data.ad_check_id] : [];
+      }),
+    );
+  }
+  return new Set(mock.reviewTranslations.flatMap((t) => (t.ad_check_id ? [t.ad_check_id] : [])));
+}
+
 /** 검토 이력 출처: 직접 한 검토(manual, 기본) · 콘텐츠 가이드가 돌린 검사(content_guide) · 둘 다(all) */
 export type AdCheckSourceFilter = AdCheckSource | "all";
 
@@ -147,28 +162,56 @@ export async function getContentGuides(): Promise<ContentGuideRow[]> {
     .toSorted((a, b) => b.created_at.localeCompare(a.created_at));
 }
 
-/** 만든 가이드 하나와 그 약기법 검사의 블록별 판정 (block_key 가 있는 줄) */
+export type GuideBlockCheck = { key: string; action: AdCheckLineRow["action"]; findings: AdCheckLineRow["findings"] };
+
+/** 만든 가이드들의 약기법 검사 블록별 판정 (가이드 id → 판정). ad_check_lines 는 한 번만 읽는다.
+ *  수정본은 새 검토(block_key 없음)로 판정했으므로 줄 순서로 블록을 찾는다 (guideSlots). 새 검토에 걸린 줄만 넘겼으면 그 줄들로 맞춘다 */
+export async function getContentGuideChecks(guides: ContentGuideRow[]): Promise<Map<string, GuideBlockCheck[]>> {
+  const out = new Map<string, GuideBlockCheck[]>();
+  if (!guides.some((g) => g.ad_check_id)) return out;
+  const lineRows = ((await readRows("ad_check_lines").catch(missingTableOnly)) ?? []).flatMap((l) => {
+    const parsed = AdCheckLineRow.safeParse(l);
+    return parsed.success ? [parsed.data] : [];
+  });
+  for (const guide of guides) {
+    const lines = lineRows.filter((l) => l.ad_check_id === guide.ad_check_id).toSorted((a, b) => a.line_index - b.line_index);
+    // 블록 + 제목 + 해시태그 판정 (lib/ai/content-guide/check.ts 의 TITLE_KEY · HASHTAG_KEY)
+    const blockKeys = new Set([...guide.body.blocks.map((b) => b.key), "title", "hashtags"]);
+    const all = guide.parent_id ? guideSlots(guide) : [];
+    // 수정본의 검토가 걸린 줄만 담았다면 줄 순서로는 못 맞추므로, 지금 문구가 그 줄의 원문이나 대체 표현과 같은 칸으로 짝을 짓는다
+    const slots =
+      all.length === lines.length
+        ? all
+        : lines.map((l) => {
+            const texts = [l.original, ...l.findings.flatMap((f) => (f.suggestion_rechecks ?? []).map((r) => r.text))];
+            return all.find((s) => texts.includes(s.text));
+          });
+    out.set(
+      guide.id,
+      lines.flatMap((l, i) => {
+        if (l.block_key) return blockKeys.has(l.block_key) ? [{ key: l.block_key, action: l.action, findings: l.findings }] : [];
+        const slot = slots[i];
+        if (!slot || !blockKeys.has(slot.key)) return [];
+        // 판정한 문구와 지금 문구가 다르면 재검토를 통과한 대체 표현으로 바꾼 줄이다 (revise API 가 그것만 받는다)
+        return [slot.text === l.original ? { key: slot.key, action: l.action, findings: l.findings } : { key: slot.key, action: "ok" as const, findings: [] }];
+      }),
+    );
+  }
+  return out;
+}
+
+/** 만든 가이드 하나와 그 약기법 검사의 블록별 판정 */
 export async function getContentGuide(id: string) {
   const guide = (await getContentGuides()).find((g) => g.id === id);
   if (!guide) return null;
-  const lineRows = guide.ad_check_id ? ((await readRows("ad_check_lines").catch(missingTableOnly)) ?? []) : [];
-  const checks = lineRows
-    .filter((l) => l.ad_check_id === guide.ad_check_id)
-    .flatMap((l) => {
-      const parsed = AdCheckLineRow.safeParse(l);
-      return parsed.success && parsed.data.block_key ? [{ key: parsed.data.block_key, action: parsed.data.action, findings: parsed.data.findings }] : [];
-    });
-  return { guide, checks };
+  return { guide, checks: (await getContentGuideChecks([guide])).get(guide.id) ?? [] };
 }
 
 /** source는 필수 (楽天·Qoo10 시계열이 섞이지 않게). category를 빼면 모든 카테고리. captured_at 오름차순 */
 export async function getTrendSnapshots(opts: { source: TrendSource; category?: string }) {
+  // Qoo10 랭킹은 화면의 [랭킹 CSV 올리기]로 DB에 저장한다 (서버 데이터 연동 작업 지침서 1번). 서버 코드는 PC 파일을 읽지 않는다
   const rows = await readRows("trend_snapshots");
-  const base = rows ? TrendSnapshot.array().parse(rows) : mock.trendSnapshots;
-  // 이 PC의 수집 CSV(실데이터): 샘플 모드에서는 같은 플랫폼·카테고리 샘플을 대신하고, DB 모드에서는 DB에 없는 플랫폼·카테고리만 채운다
-  const imported = importedSnapshots().filter((i) => !rows || !base.some((t) => t.source === i.source && t.category === i.category));
-  const replaced = (t: { source: string; category: string }) => imported.some((i) => i.source === t.source && i.category === t.category);
-  return [...base.filter((t) => !replaced(t)), ...imported]
+  return (rows ? TrendSnapshot.array().parse(rows) : mock.trendSnapshots)
     .filter((t) => t.source === opts.source)
     .filter((t) => !opts.category || t.category === opts.category)
     .toSorted((a, b) => a.captured_at.localeCompare(b.captured_at));
@@ -185,21 +228,14 @@ export async function getIngredientInterest(opts: { source: TrendSource; categor
   return latest?.data.ingredients ?? [];
 }
 
-/** 마케터가 등록한 영상 메모 (수요 · SNS 공통 패턴) */
-export async function getSnsVideoNotes() {
-  if (await dataContext()) return []; // 저장 구조가 없는 샘플 결과를 실제 결과로 표시하지 않는다.
-  return mock.snsVideoNotes;
-}
-
-/** 이 PC에 있는 실제 SNS 영상 목록 (수집 CSV, .gitignore). 없으면 빈 배열 */
-export async function getImportedSnsVideos() {
-  return importedSnsVideos();
-}
-
-/** 영상 메모에서 묶은 공통 패턴 (AI 결과 샘플) */
-export async function getSnsPatterns() {
-  if (await dataContext()) return []; // 저장 구조가 없는 샘플 결과를 실제 결과로 표시하지 않는다.
-  return mock.snsPatterns;
+/**
+ * SNS 영상 분석 결과 (sns_trend_analyses, 지침서 2번). 분석 시각 오름차순이라 카테고리마다 마지막 것이 최신이다.
+ * 테이블 적용 전이면 빈 목록 (화면은 [분석 시작] 결과만 보여 준다). 샘플 모드는 mock
+ */
+export async function getSnsAnalyses(): Promise<SnsTrendResult[]> {
+  const rows = await readRows("sns_trend_analyses").catch(missingTableOnly);
+  const list = rows ? SnsTrendAnalysisRow.array().parse(rows) : mock.snsAnalyses;
+  return list.map(analysisToResult).toSorted((a, b) => a.analyzed_at.localeCompare(b.analyzed_at));
 }
 
 export async function getGeoSnapshots() {
@@ -285,18 +321,6 @@ export async function getProjectsWithProducts() {
     products: products
       .filter((p) => p.project_id === project.id)
       .map((p) => ProjectProduct.parse({ ...p, project_id: project.id, category: p.category ?? null })),
-  }));
-}
-
-/** 홈 진행 현황판: 현황판 한 줄(자사 제품 하나)마다 8단계를 업무 흐름 순서로, 담당자 이름과 함께 */
-export async function getBoardProjects() {
-  if (await dataContext()) return []; // 저장 구조가 없는 샘플 결과를 실제 결과로 표시하지 않는다.
-  return mock.boardProjects.map((p) => ({
-    ...p,
-    stages: mock.projectStages
-      .filter((s) => s.project_id === p.id)
-      .toSorted((a, b) => StageKey.options.indexOf(a.stage) - StageKey.options.indexOf(b.stage))
-      .map((s) => ({ ...s, owner_name: mock.members.find((m) => m.user_id === s.owner_id)?.display_name ?? null })),
   }));
 }
 

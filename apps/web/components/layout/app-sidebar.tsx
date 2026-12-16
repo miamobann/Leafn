@@ -1,13 +1,16 @@
 "use client";
 
 import { History, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import Image from "next/image";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { formatDate } from "@/lib/format";
-import { activeHref, FOOTER_ITEMS, groupOf, HOME_ITEM, NAV_GROUPS, type NavGroup, type NavItem } from "./nav-config";
+import { activeHref, FOOTER_ITEMS, groupOf, HOME_ITEM, NAV_GROUPS, type NavGroup, type NavItem, type NavRole, visibleItems } from "./nav-config";
 
 const TEXT = {
+  logoAlt: "Leaf&",
+  brand: "해외마케팅",
   collapse: "사이드바 접기",
   expand: "사이드바 펼치기",
   activity: "최근 활동",
@@ -38,9 +41,9 @@ function save(key: string, value: unknown) {
 
 export type SidebarActivity = { id: string; actor_name: string; action: string; created_at: string };
 
-/** 그룹 줄은 그 탭의 첫 메뉴로 가는 링크다. 하위 메뉴는 탭 위 버튼 줄(section-tabs.tsx)에 나온다 */
-function groupLink(group: NavGroup): NavItem {
-  return { label: group.label, href: group.items[0].href, icon: group.icon };
+/** 그룹 줄은 그 탭의 (그 역할에게 보이는) 첫 메뉴로 가는 링크다. 하위 메뉴는 탭 위 버튼 줄(section-tabs.tsx)에 나온다 */
+function groupLink(group: NavGroup, role: NavRole): NavItem {
+  return { label: group.label, href: visibleItems(group, role)[0].href, icon: group.icon };
 }
 
 function NavLink({ item, active }: { item: NavItem; active: boolean }) {
@@ -50,8 +53,10 @@ function NavLink({ item, active }: { item: NavItem; active: boolean }) {
       href={item.href}
       target={item.external ? "_blank" : undefined}
       aria-current={active ? "page" : undefined}
-      className={`flex items-center gap-2 rounded-md px-3 py-1.5 text-sm whitespace-nowrap ${
-        active ? "bg-sidebar-accent font-medium" : "text-muted-foreground hover:bg-sidebar-accent"
+      className={`flex h-10 shrink-0 items-center gap-2 rounded-full px-3 text-sm whitespace-nowrap ${
+        active
+          ? "bg-sidebar-primary font-medium text-sidebar-primary-foreground"
+          : "text-sidebar-foreground hover:bg-sidebar-accent"
       }`}
     >
       {Icon && <Icon aria-hidden className="size-4 shrink-0" />}
@@ -60,10 +65,10 @@ function NavLink({ item, active }: { item: NavItem; active: boolean }) {
   );
 }
 
-// 접은 줄의 칸은 펼친 메뉴 한 줄과 같은 크기(높이 32px, 좌우 12px 여백)로 둔다.
+// 접은 줄의 칸은 펼친 메뉴 한 줄과 같은 크기(높이 40px, 좌우 12px 여백)로 둔다.
 // 그래야 접고 펼 때 아이콘이 위아래·좌우로 움직이지 않는다 (아이콘 가운데 = 사이드바 왼쪽에서 32px).
 // 오른쪽 테두리 1px 때문에 아이콘 자리가 15px로 좁아지므로, 아이콘에 shrink-0을 줘서 16px 그대로 둔다
-const RAIL_BUTTON = "flex h-8 w-full items-center rounded-md px-3";
+const RAIL_BUTTON = "flex h-10 w-full shrink-0 items-center rounded-full px-3";
 
 /** 접은 사이드바의 아이콘 한 칸. 글자가 없으므로 aria-label과 title로 이름을 알린다 */
 function RailLink({ item, active }: { item: NavItem; active: boolean }) {
@@ -75,7 +80,9 @@ function RailLink({ item, active }: { item: NavItem; active: boolean }) {
       aria-label={item.label}
       title={item.label}
       aria-current={active ? "page" : undefined}
-      className={`${RAIL_BUTTON} ${active ? "bg-sidebar-accent" : "text-muted-foreground hover:bg-sidebar-accent"}`}
+      className={`${RAIL_BUTTON} ${
+        active ? "bg-sidebar-primary text-sidebar-primary-foreground" : "text-sidebar-foreground hover:bg-sidebar-accent"
+      }`}
     >
       <Icon aria-hidden className="size-4 shrink-0" />
     </Link>
@@ -159,7 +166,7 @@ function RailActivity({ items }: { items: SidebarActivity[] }) {
   );
 }
 
-export function AppSidebar({ activity }: { activity: SidebarActivity[] }) {
+export function AppSidebar({ activity, role }: { activity: SidebarActivity[]; role: NavRole }) {
   const current = activeHref(usePathname());
   const currentGroup = groupOf(current)?.label;
   const [collapsed, setCollapsed] = useState(false);
@@ -186,8 +193,14 @@ export function AppSidebar({ activity }: { activity: SidebarActivity[] }) {
         animateWidth ? "transition-[width] duration-200 ease-out motion-reduce:transition-none" : ""
       }`}
     >
-      <div className={`flex items-center py-4 ${collapsed ? "justify-center px-2" : "justify-between pr-3 pl-5"}`}>
-        {!collapsed && <span className="text-lg font-semibold">Leafn</span>}
+      {/* 맨 윗줄은 높이를 64px로 고정한다. 접으면 로고(32px)가 빠져 줄이 낮아지고 아래 메뉴 아이콘이 4px 올라갔다 */}
+      <div className={`flex h-16 shrink-0 items-center ${collapsed ? "justify-center px-2" : "justify-between pr-3 pl-5"}`}>
+        {!collapsed && (
+          <span className="flex items-end gap-2">
+            <Image src="/brand/leaf-and-wordmark.png" alt={TEXT.logoAlt} width={102} height={32} priority />
+            <span className="pb-0.5 text-xs text-muted-foreground">{TEXT.brand}</span>
+          </span>
+        )}
         <button
           type="button"
           onClick={() => setSidebarCollapsed(!collapsed)}
@@ -201,12 +214,13 @@ export function AppSidebar({ activity }: { activity: SidebarActivity[] }) {
         </button>
       </div>
 
+      {/* 화면 높이가 모자라도 메뉴는 줄이지 않는다. 대신 맨 아래 최근 활동 목록이 그 안에서 스크롤한다 (2026-10-26) */}
       {collapsed ? (
         <>
-          <nav id={NAV_ID} className="flex flex-1 flex-col gap-0.5 overflow-y-auto px-3 pb-4">
+          <nav id={NAV_ID} className="flex shrink-0 flex-col gap-1 px-3 pb-4">
             <RailLink item={HOME_ITEM} active={current === HOME_ITEM.href} />
             {NAV_GROUPS.map((group) => (
-              <RailLink key={group.label} item={groupLink(group)} active={currentGroup === group.label} />
+              <RailLink key={group.label} item={groupLink(group, role)} active={currentGroup === group.label} />
             ))}
             <div className="mt-3 border-t border-border pt-3">
               {FOOTER_ITEMS.map((item) => (
@@ -214,14 +228,16 @@ export function AppSidebar({ activity }: { activity: SidebarActivity[] }) {
               ))}
             </div>
           </nav>
-          <RailActivity items={activity} />
+          <div className="mt-auto">
+            <RailActivity items={activity} />
+          </div>
         </>
       ) : (
         <>
-          <nav id={NAV_ID} className="flex flex-1 flex-col gap-0.5 overflow-y-auto px-3 pb-4">
+          <nav id={NAV_ID} className="flex shrink-0 flex-col gap-1 px-3 pb-4">
             <NavLink item={HOME_ITEM} active={current === HOME_ITEM.href} />
             {NAV_GROUPS.map((group) => (
-              <NavLink key={group.label} item={groupLink(group)} active={currentGroup === group.label} />
+              <NavLink key={group.label} item={groupLink(group, role)} active={currentGroup === group.label} />
             ))}
             <div className="mt-3 border-t border-border pt-3">
               {FOOTER_ITEMS.map((item) => (
@@ -229,12 +245,17 @@ export function AppSidebar({ activity }: { activity: SidebarActivity[] }) {
               ))}
             </div>
           </nav>
-          <section aria-labelledby="app-sidebar-activity-title" className="border-t border-border px-3 pt-3 pb-4">
-            <h2 id="app-sidebar-activity-title" className="px-2 pb-1.5 text-xs font-medium text-muted-foreground">
-              {TEXT.activity}
-            </h2>
-            <ActivityList items={activity} />
-          </section>
+          {/* 남는 높이를 차지하되 내용은 맨 아래에 붙인다. 모자라면 제목은 두고 목록만 스크롤한다 */}
+          <div className="flex min-h-0 flex-1 flex-col justify-end">
+            <section aria-labelledby="app-sidebar-activity-title" className="flex min-h-0 flex-col border-t border-border px-3 pt-3 pb-4">
+              <h2 id="app-sidebar-activity-title" className="shrink-0 px-2 pb-1.5 text-xs font-medium text-muted-foreground">
+                {TEXT.activity}
+              </h2>
+              <div className="min-h-0 overflow-y-auto">
+                <ActivityList items={activity} />
+              </div>
+            </section>
+          </div>
         </>
       )}
     </aside>

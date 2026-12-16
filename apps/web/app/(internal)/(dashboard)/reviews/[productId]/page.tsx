@@ -1,4 +1,7 @@
+import Link from "next/link";
 import { notFound } from "next/navigation";
+import { buttonVariants } from "@/components/ui/button";
+import { getProduct } from "@/lib/data";
 import { getAnalysisStatus } from "@/lib/data/review-analysis-actions";
 import { getReviewProductList, getReviewsOf } from "@/lib/data/reviews";
 import { platformLabel } from "@/lib/platforms";
@@ -15,6 +18,8 @@ export default async function ReviewReportPage({ params }: { params: Promise<{ p
   const lang = product.kind === "own" ? "ko" : "ja";
   const reviews = (await getReviewsOf(productId)).filter((r) => r.lang === lang);
   const status = await getAnalysisStatus(productId);
+  // 자사 제품 리포트는 판매 중이면 요약 탭(시안 · 결재)으로 가는 입구를 보인다
+  const owned = product.kind === "own" ? await getProduct(productId) : null;
 
   // 경쟁 리포트는 같은 카테고리의 우리 제품(국내 리뷰가 가장 많은 것)과 주제를 맞대 본다
   let ownCompare = null;
@@ -33,6 +38,14 @@ export default async function ReviewReportPage({ params }: { params: Promise<{ p
   return (
     <>
       <AnalyzeButton productId={productId} pending={status.pending} untranslated={status.untranslated} untitled={status.untitled} />
+      {/* 결재는 요약 탭에서 한다: 소구점 · 일본어 후기를 담은 뒤 한 줄 결론을 쓰고 올린다 */}
+      {owned?.sale_status === "on_sale" && (
+        <div className="mb-4 flex justify-end">
+          <Link href={`/reviews/summary?product=${productId}`} className={buttonVariants({ variant: "outline", size: "sm" })}>
+            요약에서 결재 올리기 →
+          </Link>
+        </div>
+      )}
       <ReportView
         product={{ ...product, platformLabel: platformLabel(product.platform) }}
         reviews={reviews}
